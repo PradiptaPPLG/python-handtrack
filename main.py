@@ -9,13 +9,14 @@ HandLandmarker = mp.tasks.vision.HandLandmarker
 HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
 
+# --- PERFORMANCE: Turunkan confidence threshold agar MediaPipe lebih cepat ---
 options = HandLandmarkerOptions(
     base_options=BaseOptions(model_asset_path='hand_landmarker.task'),
     running_mode=VisionRunningMode.VIDEO,
     num_hands=2,
-    min_hand_detection_confidence=0.7,
-    min_hand_presence_confidence=0.7,
-    min_tracking_confidence=0.7
+    min_hand_detection_confidence=0.5,
+    min_hand_presence_confidence=0.5,
+    min_tracking_confidence=0.5
 )
 landmarker = HandLandmarker.create_from_options(options)
 
@@ -34,23 +35,44 @@ except Exception as e:
 
 cap = cv2.VideoCapture(0)
 
-# Generate Galaxy Background
-galaxy_bg = np.zeros((1080, 1920, 3), dtype=np.uint8) 
-galaxy_bg[:] = (30, 10, 40) # Space purple
-for _ in range(800):
-    sx = np.random.randint(0, 1920)
-    sy = np.random.randint(0, 1080)
+# --- PERFORMANCE: Set resolusi kamera ke 640x480 agar ringan ---
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+cap.set(cv2.CAP_PROP_FPS, 30)
+
+# Baca resolusi aktual dari kamera setelah di-set
+actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+print(f"Resolusi kamera: {actual_w}x{actual_h}")
+
+# --- PERFORMANCE: Generate galaxy bg sesuai ukuran kamera saja (bukan 1920x1080) ---
+galaxy_bg = np.zeros((actual_h, actual_w, 3), dtype=np.uint8)
+galaxy_bg[:] = (30, 10, 40)
+for _ in range(300):
+    sx = np.random.randint(0, actual_w)
+    sy = np.random.randint(0, actual_h)
     galaxy_bg[sy, sx] = (255, 255, 255)
-for _ in range(100):
-    sx = np.random.randint(0, 1920)
-    sy = np.random.randint(0, 1080)
-    cv2.circle(galaxy_bg, (sx, sy), np.random.randint(2, 6), (np.random.randint(150, 255), np.random.randint(100, 255), 255), -1)
+for _ in range(40):
+    sx = np.random.randint(0, actual_w)
+    sy = np.random.randint(0, actual_h)
+    cv2.circle(galaxy_bg, (sx, sy), np.random.randint(2, 5), (np.random.randint(150, 255), np.random.randint(100, 255), 255), -1)
 
 print("Membuka Kamera... Tekan tombol 'q' di keyboard untuk keluar.")
 
 filters = ["MONO", "DUAL-TONE", "PIXELATE", "INVERT", "SEPIA", "BLUR", "THERMAL", "SKETCH", "GLITCH", "NEON", "GALAXY"]
 current_filter = 0
 gesture_triggered = False
+
+# --- PERFORMANCE: Pre-generate partikel random agar tidak generate tiap frame ---
+PARTICLE_COUNT = 20
+particle_offsets = [(np.random.uniform(0, 1), np.random.randint(-10, 10), np.random.randint(-10, 10), np.random.randint(1, 4)) for _ in range(PARTICLE_COUNT)]
+
+# --- PERFORMANCE: Frame skip counter untuk deteksi tangan ---
+frame_count = 0
+DETECT_EVERY_N_FRAMES = 3  # Deteksi tangan tiap 3 frame, render tiap frame
+last_results = None
+
+
 
 def apply_filter(roi, filter_name, x=0, y=0, mask_person=None, frame_galaxy=None):
     if filter_name == "MONO":
@@ -59,7 +81,8 @@ def apply_filter(roi, filter_name, x=0, y=0, mask_person=None, frame_galaxy=None
     elif filter_name == "INVERT":
         return cv2.bitwise_not(roi)
     elif filter_name == "BLUR":
-        return cv2.GaussianBlur(roi, (25, 25), 0)
+        # --- PERFORMANCE: Kurangi kernel blur dari (25,25) ke (15,15) ---
+        return cv2.GaussianBlur(roi, (15, 15), 0)
     elif filter_name == "SEPIA":
         kernel = np.array([[0.272, 0.534, 0.131],
                            [0.349, 0.686, 0.168],
@@ -70,8 +93,8 @@ def apply_filter(roi, filter_name, x=0, y=0, mask_person=None, frame_galaxy=None
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         _, mask_c = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
         filtered = np.zeros_like(roi)
-        filtered[mask_c == 255] = [0, 165, 255] # Orange
-        filtered[mask_c == 0] = [147, 20, 255]  # Pink
+        filtered[mask_c == 255] = [0, 165, 255]
+        filtered[mask_c == 0] = [147, 20, 255]
         return filtered
     elif filter_name == "PIXELATE":
         h_r, w_r = roi.shape[:2]
@@ -83,7 +106,8 @@ def apply_filter(roi, filter_name, x=0, y=0, mask_person=None, frame_galaxy=None
     elif filter_name == "SKETCH":
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         inv = cv2.bitwise_not(gray)
-        blur = cv2.GaussianBlur(inv, (21, 21), 0)
+        # --- PERFORMANCE: Kurangi kernel sketch dari (21,21) ke (11,11) ---
+        blur = cv2.GaussianBlur(inv, (11, 11), 0)
         sketch = cv2.divide(gray, 255 - blur, scale=256)
         return cv2.cvtColor(sketch, cv2.COLOR_GRAY2BGR)
     elif filter_name == "GLITCH":
@@ -106,46 +130,50 @@ def apply_filter(roi, filter_name, x=0, y=0, mask_person=None, frame_galaxy=None
         bh, bw = roi.shape[:2]
         roi_mask = mask_person[y:y+bh, x:x+bw]
         roi_galaxy = frame_galaxy[y:y+bh, x:x+bw]
-        
         bg_condition = (roi_mask == 0)
         filtered = roi.copy()
         filtered[bg_condition] = roi_galaxy[bg_condition]
         return filtered
-        
+
     return roi
+
 
 while True:
     success, img = cap.read()
     if not success:
         break
 
-    img = cv2.flip(img, 1) 
+    img = cv2.flip(img, 1)
     h, w, c = img.shape
-    
-    # Crop galaxy bg to match frame size dynamically
     frame_galaxy = galaxy_bg[:h, :w]
 
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
     timestamp_ms = time.time_ns() // 1_000_000
-    
-    results = landmarker.detect_for_video(mp_image, timestamp_ms)
-    
-    filter_name = filters[current_filter]
-    
-    mask_person = None
-    if filter_name == "GALAXY" and segmenter is not None:
-        seg_result = segmenter.segment_for_video(mp_image, timestamp_ms)
-        if seg_result.category_mask is not None:
-            mask_person = seg_result.category_mask.numpy_view()
-            if mask_person.shape != (h, w):
-                mask_person = cv2.resize(mask_person, (w, h), interpolation=cv2.INTER_NEAREST)
 
+    # --- PERFORMANCE: Hanya jalankan deteksi tangan tiap N frame ---
+    frame_count += 1
+    if frame_count % DETECT_EVERY_N_FRAMES == 0:
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        last_results = landmarker.detect_for_video(mp_image, timestamp_ms)
+
+        filter_name = filters[current_filter]
+        mask_person = None
+        if filter_name == "GALAXY" and segmenter is not None:
+            seg_result = segmenter.segment_for_video(mp_image, timestamp_ms)
+            if seg_result.category_mask is not None:
+                mask_person = seg_result.category_mask.numpy_view()
+                if mask_person.shape != (h, w):
+                    mask_person = cv2.resize(mask_person, (w, h), interpolation=cv2.INTER_NEAREST)
+    else:
+        # Pakai hasil deteksi terakhir
+        filter_name = filters[current_filter]
+        mask_person = None
+
+    results = last_results
     pts_portal = []
     change_filter = False
 
-    if results.hand_landmarks:
-        # Cek gestur untuk ganti filter
+    if results and results.hand_landmarks:
         if len(results.hand_landmarks) >= 2:
             idx0 = results.hand_landmarks[0][8]
             idx1 = results.hand_landmarks[1][8]
@@ -153,20 +181,15 @@ while True:
             pt1 = (int(idx1.x * w), int(idx1.y * h))
             if math.hypot(pt0[0]-pt1[0], pt0[1]-pt1[1]) < 40:
                 change_filter = True
-                
-        # Cek gestur cubit jempol & telunjuk untuk GAMBAR
+
         for hand_lms in results.hand_landmarks:
             thumb = hand_lms[4]
-            index = hand_lms[8]
-            tx, ty = int(thumb.x * w), int(thumb.y * h)
-            ix, iy = int(index.x * w), int(index.y * h)
-                
-            # Gestur ganti filter cadangan (Jempol & Kelingking)
             pinky = hand_lms[20]
+            tx, ty = int(thumb.x * w), int(thumb.y * h)
             px, py = int(pinky.x * w), int(pinky.y * h)
             if math.hypot(tx - px, ty - py) < 40:
                 change_filter = True
-                
+
         if change_filter:
             if not gesture_triggered:
                 current_filter = (current_filter + 1) % len(filters)
@@ -181,52 +204,50 @@ while True:
                     pts_portal.append([cx, cy])
                     cv2.circle(img, (cx, cy), 8, (255, 255, 0), cv2.FILLED)
 
-        # 4 POIN -> PORTAL MIRING (Polygon)
         if len(pts_portal) == 4:
             pts_portal.sort(key=lambda p: p[1])
             top_pts = pts_portal[:2]
             bottom_pts = pts_portal[2:]
             top_pts.sort(key=lambda p: p[0])
             bottom_pts.sort(key=lambda p: p[0])
-            
+
             poly_pts = np.array([top_pts[0], top_pts[1], bottom_pts[1], bottom_pts[0]], dtype=np.int32)
-            
+
             x, y, bw, bh = cv2.boundingRect(poly_pts)
             x, y = max(0, x), max(0, y)
             bw, bh = min(w - x, bw), min(h - y, bh)
-            
+
             if bw > 0 and bh > 0:
                 roi = img[y:y+bh, x:x+bw].copy()
                 filtered_roi = apply_filter(roi, filter_name, x, y, mask_person, frame_galaxy)
-                
+
                 mask = np.zeros((bh, bw), dtype=np.uint8)
                 poly_roi = poly_pts - [x, y]
                 cv2.fillPoly(mask, [poly_roi], 255)
                 mask_3ch = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-                
-                img[y:y+bh, x:x+bw] = np.where(mask_3ch == 255, filtered_roi, roi)
-                
-                cv2.polylines(img, [poly_pts], True, (255, 255, 255), 2)
-                
-                # --- PARTIKEL GLOW DI TEPI PORTAL ---
-                for i in range(4):
-                    pt1 = poly_pts[i]
-                    pt2 = poly_pts[(i+1)%4]
-                    for _ in range(5):
-                        alpha = np.random.random()
-                        px = int(pt1[0] * alpha + pt2[0] * (1 - alpha)) + np.random.randint(-15, 15)
-                        py = int(pt1[1] * alpha + pt2[1] * (1 - alpha)) + np.random.randint(-15, 15)
-                        cv2.circle(img, (px, py), np.random.randint(1, 4), (0, 255, 255), -1)
 
-                cv2.putText(img, f"PORTAL: {filter_name}", (top_pts[0][0], top_pts[0][1] - 10), 
+                img[y:y+bh, x:x+bw] = np.where(mask_3ch == 255, filtered_roi, roi)
+                cv2.polylines(img, [poly_pts], True, (255, 255, 255), 2)
+
+                # --- PERFORMANCE: Pakai pre-generated partikel, bukan random tiap frame ---
+                for i in range(4):
+                    pt1_edge = poly_pts[i]
+                    pt2_edge = poly_pts[(i+1) % 4]
+                    for j in range(5):
+                        alpha, ox, oy, radius = particle_offsets[(i * 5 + j) % PARTICLE_COUNT]
+                        px_p = int(pt1_edge[0] * alpha + pt2_edge[0] * (1 - alpha)) + ox
+                        py_p = int(pt1_edge[1] * alpha + pt2_edge[1] * (1 - alpha)) + oy
+                        cv2.circle(img, (px_p, py_p), radius, (0, 255, 255), -1)
+
+                cv2.putText(img, f"PORTAL: {filter_name}", (top_pts[0][0], top_pts[0][1] - 10),
                             cv2.FONT_HERSHEY_PLAIN, 1.5, (255, 255, 255), 2)
 
-    # Overlay Teks
+    # Overlay teks
     cv2.putText(img, "Ganti Filter: Jempol & Kelingking", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
     cv2.putText(img, f"Filter Aktif: {filters[current_filter]}", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
     cv2.imshow('RETROLENS Pake Python', img)
-    
+
     key = cv2.waitKey(1) & 0xFF
     if key == ord('q'):
         break
